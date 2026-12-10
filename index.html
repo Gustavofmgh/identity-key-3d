@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UNOde50 · Identity Key</title>
+<link rel="icon" href="data:,">
+<meta name="robots" content="noindex,nofollow">
+<style>
+  html,body{margin:0}
+  /* degradado de la foto (esquinas muestreadas) mientras carga el 3D */
+  body{background:linear-gradient(105deg,#eec6b0 0%,#ecb8a5 48%,#e19685 100%) fixed;overflow-x:hidden}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;display:block;cursor:grab;opacity:0;transition:opacity 1s}
+  #gl.ready{opacity:1}
+  #gl.drag{cursor:grabbing}
+  main{position:relative;pointer-events:none}
+  .stage{position:relative}
+  /* contenedores de texto por etapa: vacíos, pegados al centro vertical de la columna izquierda */
+  .stage-text{position:sticky;top:50vh;transform:translateY(-50%);margin-left:7vw;width:min(30vw,460px);min-height:1px}
+  #stage-hero,#stage-assemble{margin:0 auto;top:84vh;text-align:center}
+  /* contenedores por componente: siguen en pantalla a su pieza (los mueve el JS) */
+  #parts{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+  .part{position:absolute;left:0;top:0;width:clamp(240px,21vw,360px);opacity:0;will-change:transform,opacity}
+  .part img{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;border-radius:2px;box-shadow:0 26px 48px -26px rgba(110,45,25,.55)}
+  .part-text{margin-top:16px;min-height:1px}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<!-- Etapas del scroll. Cada .stage-text está vacío: ahí va el texto. -->
+<main>
+  <section class="stage" data-stage="hero"     style="height:110vh"><div class="stage-text" id="stage-hero"></div></section>
+  <section class="stage" data-stage="cut"      style="height:260vh"><div class="stage-text" id="stage-cut"></div></section>
+  <section class="stage" data-stage="explode"  style="height:220vh"><div class="stage-text" id="stage-explode"></div></section>
+  <section class="stage" data-stage="tour"     style="height:1000vh"><div class="stage-text" id="stage-tour"></div></section>
+  <section class="stage" data-stage="antennas" style="height:240vh"><div class="stage-text" id="stage-antennas"></div></section>
+  <section class="stage" data-stage="assemble" style="height:220vh"><div class="stage-text" id="stage-assemble"></div></section>
+</main>
+
+<!-- Un contenedor por componente: foto de detalle + hueco de texto vacío (#part-…). -->
+<div id="parts">
+  <div class="part" data-part="ppg"><img src="assets/parts/ppg.jpg" alt=""><div class="part-text" id="part-ppg"></div></div>
+  <div class="part" data-part="charge"><img src="assets/parts/charge.jpg" alt=""><div class="part-text" id="part-charge"></div></div>
+  <div class="part" data-part="ble"><img src="assets/parts/ble.jpg" alt=""><div class="part-text" id="part-ble"></div></div>
+  <div class="part" data-part="imu"><img src="assets/parts/imu.jpg" alt=""><div class="part-text" id="part-imu"></div></div>
+  <div class="part" data-part="flex"><img src="assets/parts/flex.jpg" alt=""><div class="part-text" id="part-flex"></div></div>
+  <div class="part" data-part="frame"><img src="assets/parts/frame.jpg" alt=""><div class="part-text" id="part-frame"></div></div>
+  <div class="part" data-part="nfc"><img src="assets/parts/nfc.jpg" alt=""><div class="part-text" id="part-nfc"></div></div>
+  <div class="part" data-part="secure"><img src="assets/parts/secure.jpg" alt=""><div class="part-text" id="part-secure"></div></div>
+  <div class="part" data-part="harvester"><img src="assets/parts/harvester.jpg" alt=""><div class="part-text" id="part-harvester"></div></div>
+  <div class="part" data-part="battery"><img src="assets/parts/battery.jpg" alt=""><div class="part-text" id="part-battery"></div></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { CopyShader } from 'three/addons/shaders/CopyShader.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+/* ───────────────────────── utilidades ───────────────────────── */
+const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+const cl = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const ss = (a, b, x) => { x = cl((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix = (a, b, t) => a + (b - a) * t;
+const wrap = a => ((a % 360) + 360) % 360;
+const ad = (a, b) => { const d = wrap(a - b); return d > 180 ? d - 360 : d; };   // diferencia angular con signo
+const fn = v => typeof v === 'function' ? v : () => v;
+const Q = new URLSearchParams(location.search);
+
+/* ───────────────────────── forma del anillo (mm) ─────────────────────────
+   Coordenadas: θ alrededor del eje Y (grados), y a lo largo del eje, ρ = distancia radial sobre el taladro.
+   Oro: θ ∈ [-60, 60]. Rojo: θ ∈ [60, 300]. Todo es periódico en θ. */
+const Ri = 8.6, C0 = .4, RF = .3;            // radio interior, grosor del aro interior, radio del canto
+const FLEX = .12, CH1 = 1.55, FE1 = 1.65;    // grosor del flex, techo de la capa de chips, techo de la ferrita
+const se = (x, n) => { x = Math.abs(x); return x >= 1 ? 0 : Math.pow(1 - Math.pow(x, n), 1 / n); };
+const goldK = th => Math.cos(Math.min(Math.abs(ad(th, 4)) / 66, 1) * Math.PI / 2) ** 2;
+const isGold = th => 1 - ss(-7, 7, Math.abs(ad(th, 0)) - 60);
+const T  = th => 3.0 + .6 * goldK(th) + .1 * Math.sin(2 * th * D2R + 1) + .07 * Math.sin(3 * th * D2R + 2.2) + .04 * Math.sin(5 * th * D2R + .4); // pared
+const Wd = th => 5.8 + .45 * goldK(th) + .09 * Math.sin(3 * th * D2R + 4) + .05 * Math.sin(4 * th * D2R + 1);                                       // ancho
+const tsh = th => .7 - .25 * isGold(th);                                             // grosor de carcasa: 0,45 oro / 0,7 rojo
+const wob = th => .16 * Math.sin((th - 30) * D2R) + .07 * Math.sin(2 * th * D2R + 1); // alabeo del aro
+const out = (th, y) => RF + (T(th) - RF) * se(2 * y / Wd(th), 2.2);                  // perfil exterior
+const lb  = (th, y) => { const a = Math.abs(y) - (Wd(th) / 2 - RF); return a > 0 ? RF - Math.sqrt(Math.max(0, RF * RF - a * a)) : 0; }; // canto redondeado del taladro
+const hwIn = th => Wd(th) / 2 - .5, Hc = th => T(th) - tsh(th) - C0;
+const cav = (th, y, d = 0) => { const hw = hwIn(th) - d; return Math.abs(y) < hw ? C0 + (Hc(th) - d) * se(y / hw, 2.6) : C0 - 1e-3; };   // techo de la cavidad (retranqueado d)
+const yD  = (th, r, d = 0) => { const q = (r - C0) / (Hc(th) - d); return q >= 1 ? 0 : (hwIn(th) - d) * Math.pow(1 - Math.pow(Math.max(q, 0), 2.6), 1 / 2.6); };
+const P = (th, y, r) => { const a = th * D2R, R = Ri + r; return [R * Math.cos(a), y + wob(th), R * Math.sin(a)]; };
+
+// PCB flexible: pegado al aro interior, salta por encima del módulo de pulso y tiene islas rígidas planas bajo los chips grandes
+const D0 = Ri + C0 + FLEX;
+const islands = [{ th: 112, half: Math.atan(2.35 / D0) * R2D }, { th: 146, half: Math.atan(1.6 / D0) * R2D }];
+const fb = th => { const w = wrap(th); return C0 + (CH1 - FLEX - C0) * ss(60.2, 61.8, w) * (1 - ss(96.2, 97.8, w)); };
+const isl = th => { for (const s of islands) { const d = ad(th, s.th); if (Math.abs(d) < s.half) return D0 / Math.cos(d * D2R) - D0; } return 0; };
+const ft = th => fb(th) + FLEX + isl(th);
+
+/* ───────────────────────── constructor de sólidos ─────────────────────────
+   Todo sólido es una rejilla (i,j) con suelo y techo en ρ. Se emiten techo, suelo y una pared en cada
+   borde de celda sin vecina: siempre queda cerrado, con tapas en los extremos. */
+function solid(N, M, at, place = P) {
+  const n1 = M + 1, V = new Array((N + 1) * n1);
+  for (let i = 0; i <= N; i++) for (let j = 0; j <= M; j++) V[i * n1 + j] = at(i, j);
+  const thick = (i, j) => { const v = V[i * n1 + j]; return v[3] - v[2] > 1e-4; };
+  const inC = (i, j) => i >= 0 && j >= 0 && i < N && j < M && (thick(i, j) || thick(i + 1, j) || thick(i, j + 1) || thick(i + 1, j + 1));
+  const pos = [], uv = [], idx = [], ids = new Int32Array(6 * (N + 1) * n1 * 2).fill(-1);
+  const vtx = (set, i, j, top) => {
+    const k = ((set * (N + 1) + i) * n1 + j) * 2 + top;
+    if (ids[k] < 0) {
+      const v = V[i * n1 + j], r = top ? v[3] : v[2], p = place(v[0], v[1], r);
+      ids[k] = pos.length / 3; pos.push(p[0], p[1], p[2]);
+      set < 2 ? uv.push(v[4], v[5]) : uv.push(.31, .57);   // caras de corte y cantos: lisos, sin relieve de textura
+    }
+    return ids[k];
+  };
+  const quad = (a, b, c, d, i, j, kind) => {       // orienta la cara hacia fuera
+    const px = k => pos[k * 3], py = k => pos[k * 3 + 1], pz = k => pos[k * 3 + 2];
+    const ux = px(c) - px(a), uy = py(c) - py(a), uz = pz(c) - pz(a), vx = px(d) - px(b), vy = py(d) - py(b), vz = pz(d) - pz(b);
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (nx * nx + ny * ny + nz * nz < 1e-14) return;
+    const v = V[i * n1 + j], r = (v[2] + v[3]) / 2, o = place(v[0], v[1], r);
+    const e = kind < 2 ? place(v[0], v[1], r + .01) : kind < 4 ? place(v[0] + .01, v[1], r) : place(v[0], v[1] + .01, r);
+    const sgn = (kind % 2 ? -1 : 1) * ((e[0] - o[0]) * nx + (e[1] - o[1]) * ny + (e[2] - o[2]) * nz);
+    sgn > 0 ? idx.push(a, b, d, b, c, d) : idx.push(a, d, b, b, d, c);
+  };
+  for (let i = 0; i < N; i++) for (let j = 0; j < M; j++) {
+    if (!inC(i, j)) continue;
+    quad(vtx(0, i, j, 1), vtx(0, i + 1, j, 1), vtx(0, i + 1, j + 1, 1), vtx(0, i, j + 1, 1), i, j, 0);
+    quad(vtx(1, i, j, 0), vtx(1, i + 1, j, 0), vtx(1, i + 1, j + 1, 0), vtx(1, i, j + 1, 0), i, j, 1);
+    if (!inC(i - 1, j)) quad(vtx(2, i, j, 0), vtx(2, i, j + 1, 0), vtx(2, i, j + 1, 1), vtx(2, i, j, 1), i, j, 3);
+    if (!inC(i + 1, j)) quad(vtx(3, i + 1, j, 0), vtx(3, i + 1, j + 1, 0), vtx(3, i + 1, j + 1, 1), vtx(3, i + 1, j, 1), i + 1, j, 2);
+    if (!inC(i, j - 1)) quad(vtx(4, i, j, 0), vtx(4, i + 1, j, 0), vtx(4, i + 1, j, 1), vtx(4, i, j, 1), i, j, 5);
+    if (!inC(i, j + 1)) quad(vtx(5, i, j + 1, 0), vtx(5, i + 1, j + 1, 0), vtx(5, i + 1, j + 1, 1), vtx(5, i, j + 1, 1), i, j + 1, 4);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+
+// El corte: dos planos que pasan por el eje. Cada pieza que los cruza se parte en dos sólidos con su tapa.
+const CUTS = [252, 332], EPS = .12;
+const cutsIn = (a, b) => { const r = []; for (const c of CUTS) for (let k = -2; k <= 2; k++) { const x = c + 360 * k; if (x > a + 1e-6 && x < b - 1e-6) r.push(x); } return r.sort((p, q) => p - q); };
+const inWedge = th => { const w = wrap(th); return w > CUTS[0] && w < CUTS[1]; };
+const dedupe = (arr, min) => { const o = []; for (const x of [...arr].sort((p, q) => p - q)) if (!o.length || x - o[o.length - 1] > min) o.push(x); return o; };
+
+/* Pieza en arco: barre θ∈[t0,t1], y∈[y0,y1], ρ∈[r0,r1] y, si clip, la recorta contra el techo de la cavidad
+   para que llene el hueco hasta la carcasa. tb/yb: escalones (cajeras, ventanas). c: chaflán. */
+function arc(o) {
+  const { t0, t1, clip = true, c = .04, dt = 1, ny = 10, seam } = o;
+  const R0 = fn(o.r0 ?? 0), R1 = fn(o.r1 ?? 99), IN = fn(o.inset ?? 0), Y0 = fn(o.y0 ?? -99), Y1 = fn(o.y1 ?? 99);
+  const RC = fn(o.rc ?? (typeof o.r0 === 'function' ? th => o.r0(th, 0) : (o.r0 ?? 0)));
+  const cosS = o.cos ?? clip, tb = dedupe(o.tb || [], .4), yb = dedupe(o.yb || [], .08);
+  const ext = th => { if (!clip) return [Y0(th), Y1(th)]; const yd = yD(th, RC(th), IN(th)); return [Math.max(Y0(th), -yd), Math.min(Y1(th), yd)]; };
+  const ends = [t0, ...(o.noSplit ? [] : cutsIn(t0, t1)), t1], res = [], cth = c / (Ri + 1.2) * R2D;
+  for (let s = 0; s < ends.length - 1; s++) {
+    const a = ends[s], b = ends[s + 1], cutA = s > 0 || o.flatEnds, cutB = s < ends.length - 2 || o.flatEnds;
+    const br = [a, ...tb.filter(x => x > a + .4 && x < b - .4), b];
+    let rows = [];
+    for (let k = 0; k < br.length - 1; k++) {
+      const p = br[k] + (k > 0 ? EPS : 0), q = br[k + 1] - (k < br.length - 2 ? EPS : 0), n = Math.max(1, Math.ceil((q - p) / dt));
+      for (let m = 0; m <= n; m++) rows.push(p + (q - p) * m / n);
+    }
+    if (c && !cutA) rows = [a, a + cth, ...rows.filter(x => x > a + cth * 1.6)];
+    if (c && !cutB) rows = [...rows.filter(x => x < b - cth * 1.6), b - cth, b];
+    const N = rows.length - 1;
+    // columnas
+    const [mlo, mhi] = ext((a + b) / 2), pts0 = [mlo, ...yb, mhi];
+    const segN = pts0.slice(1).map((p, k) => Math.max(yb.length ? 2 : 1, Math.round(ny * (p - pts0[k]) / Math.max(mhi - mlo, 1e-6))));
+    const colsFor = th => {
+      const [lo, hi] = ext(th), pts = [lo, ...yb, hi], cols = [];
+      for (let k = 0; k < pts.length - 1; k++) {
+        const p = pts[k] + (k > 0 ? .02 : 0), q = pts[k + 1] - (k < pts.length - 2 ? .02 : 0), n = segN[k], first = k == 0, last = k == pts.length - 2;
+        for (let m = 0; m <= n; m++) {
+          let x = m / n;
+          if (cosS) x = first && last ? .5 - .5 * Math.cos(Math.PI * x) : first ? 1 - Math.cos(Math.PI / 2 * x) : last ? Math.sin(Math.PI / 2 * x) : x;
+          cols.push(p + (q - p) * x);
+        }
+      }
+      if (c) { cols.splice(1, 0, cols[0] + Math.min(c, (cols[1] - cols[0]) / 2)); const L = cols.length; cols.splice(L - 1, 0, cols[L - 1] - Math.min(c, (cols[L - 1] - cols[L - 2]) / 2)); }
+      return cols;
+    };
+    const M = colsFor((a + b) / 2).length - 1, cache = seam ? null : rows.map(colsFor);
+    const at = (i, j) => {
+      let th = rows[i], y;
+      if (seam) { const u = 2 * j / M - 1; th += seam[0](u) * (1 - ss(0, 14, rows[i] - t0)) + seam[1](u) * (1 - ss(0, 14, t1 - rows[i])); y = colsFor(th)[j]; }
+      else y = cache[i][j];
+      const top = R1(th, y);
+      let lo = Math.min(R0(th, y), top), hi = Math.min(top, clip ? cav(th, y, IN(th)) : 99);
+      const e = c && ((i == 0 && !cutA) || (i == N && !cutB) || j == 0 || j == M);
+      if (e) { lo += c; hi -= c; }
+      if (hi < lo) { if (e) lo = hi = (lo + hi) / 2; else hi = lo; }
+      return [th, y, lo, hi, th * D2R * 10.5, o.vmap ? o.vmap(th, y) : y];
+    };
+    res.push({ geo: solid(N, M, at), wedge: inWedge((a + b) / 2) });
+  }
+  return res;
+}
+
+/* Pieza plana (chip, pin, bola de soldadura): caja con chaflán sobre el plano tangente en θ. */
+function box({ th, y = 0, r0, ax = 0, lx, ly, h, c = .04 }) {
+  const D = Ri + r0, a = th * D2R, cs = Math.cos(a), sn = Math.sin(a), w = wob(th);
+  const place = (A, B, z) => [(D + z) * cs - A * sn, y + B + w, (D + z) * sn + A * cs];
+  const a0 = ax - lx / 2, a1 = ax + lx / 2, res = [];
+  const cc = CUTS.filter(cu => Math.abs(ad(cu, th)) < 45).map(cu => D * Math.tan(ad(cu, th) * D2R)).filter(x => x > a0 + 1e-3 && x < a1 - 1e-3).sort((p, q) => p - q);
+  const ends = [a0, ...cc, a1];
+  for (let s = 0; s < ends.length - 1; s++) {
+    const A0 = ends[s], A1 = ends[s + 1], cutA = s > 0, cutB = s < ends.length - 2;
+    const as = [A0]; if (c && !cutA) as.push(A0 + c); if (c && !cutB) as.push(A1 - c); as.push(A1);
+    const bs = c ? [-ly / 2, -ly / 2 + c, ly / 2 - c, ly / 2] : [-ly / 2, ly / 2], N = as.length - 1, M = bs.length - 1;
+    const at = (i, j) => { const e = c && ((i == 0 && !cutA) || (i == N && !cutB) || j == 0 || j == M); return [as[i], bs[j], e ? c : 0, e ? h - c : h, as[i], bs[j]]; };
+    res.push({ geo: solid(N, M, at, place), wedge: inWedge(th + Math.atan((A0 + A1) / 2 / D) * R2D) });
+  }
+  return res;
+}
+
+/* Bobina plana en forma de estadio: espiras concéntricas de cobre que siguen el techo de la cavidad. */
+function stadium({ tc, A, ys, w, Rm = Ri + 1.9 }) {
+  const res = [], r0 = (th, y) => cav(th, y) - .1;
+  for (const yk of ys) {
+    const dth = (A - yk) / (Rm * D2R);
+    for (const sg of [-1, 1]) res.push(...arc({ t0: tc - dth, t1: tc + dth, y0: sg * yk - w / 2, y1: sg * yk + w / 2, r0, rc: FE1 + .02, c: .02, flatEnds: true, ny: 2, cos: false, dt: 1.5 }));
+    for (const dir of [-1, 1]) {
+      const N = 22, tcc = tc + dir * dth;
+      const at = (i, j) => {
+        const ph = Math.PI * i / N, rad = yk + (j - .5) * w, th = tcc + dir * rad * Math.sin(ph) / (Rm * D2R), y = rad * Math.cos(ph), top = cav(th, y);
+        return top < FE1 + .11 ? [th, y, FE1, FE1, 0, 0] : [th, y, top - .1, top, th * D2R * 10.5, y];
+      };
+      res.push({ geo: solid(N, 1, at), wedge: inWedge(tcc) });
+    }
+  }
+  return res;
+}
+
+/* ───────────────────────── montaje por componentes ───────────────────────── */
+const buckets = new Map();
+const add = (comp, lvl, mat, pieces, tag = '') => {
+  for (const p of pieces) { const k = [comp, lvl, mat, p.wedge ? 1 : 0, tag].join('|'); (buckets.get(k) || buckets.set(k, []).get(k)).push(p.geo); }
+};
+
+// martillado: golpes irregulares como geometría real (el normal map añade el detalle fino)
+const hash = (i, j, k) => { const s = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5453; return s - Math.floor(s); };
+function ham(th, y) {
+  const W2 = Wd(th) / 2, u = cl(y / W2, -1, 1), v = Math.asin(u) * W2 * 1.15, a = ad(th, 0) * D2R * 11.6, S = 1.9;
+  const ci = Math.floor(a / S), cj = Math.floor(v / S); let d = 0;
+  for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
+    const i = ci + di, j = cj + dj, cx = (i + .5 + (hash(i, j, 1) - .5) * .9) * S, cy = (j + .5 + (hash(i, j, 2) - .5) * .9) * S;
+    const q = Math.hypot(a - cx, v - cy) / (1 + .7 * hash(i, j, 3));
+    if (q < 1) d = Math.min(d, -(.07 + .13 * hash(i, j, 4)) * (1 - q * q) ** 2);
+  }
+  const lump = .07 * Math.sin(a * .9 + 1.3) * Math.cos(v * .8 + .4) + .05 * Math.sin(a * 1.9 + v * 1.3);
+  return (d + lump) * (1 - ss(.9, 1, Math.abs(u)));
+}
+
+// carcasas: oro martillado (1/3) y rojo coral (2/3) con costura orgánica compartida
+const SA = u => 4.5 * Math.sin(1.7 * u + .6) + 2 * Math.sin(3.9 * u + 2), SB = u => -(3.5 * Math.sin(1.4 * u - .8) + 2.5 * Math.sin(3.3 * u + 1.1));
+const vArc = (th, y) => { const w = Wd(th) / 2; return Math.asin(cl(y / w, -1, 1)) * w * 1.25; };   // v ≈ longitud de arco sobre la cúpula
+const yS0 = th => -Wd(th) / 2 * .9995, yS1 = th => Wd(th) / 2 * .9995, shellBot = (th, y) => Math.max(C0, cav(th, y));
+const lip = th => .06 * (1 - ss(0, 12, Math.min(Math.abs(ad(th, 60)), Math.abs(ad(th, 300)))));
+add('shellG', 'shG', 'goldH', arc({ t0: -60, t1: 60, y0: yS0, y1: yS1, clip: false, cos: true, r0: shellBot, r1: (th, y) => out(th, y) + ham(th, y), dt: .4, ny: 64, c: .07, seam: [SB, SA], vmap: vArc }));
+add('shellR', 'shR', 'red', arc({ t0: 60, t1: 300, y0: yS0, y1: yS1, clip: false, cos: true, r0: shellBot, r1: (th, y) => out(th, y) + lip(th) + .03 * Math.sin(th * D2R * 7 + y) * Math.cos(y * .9 + th * D2R * 3), dt: .75, ny: 44, c: .07, seam: [SA, SB], vmap: vArc }));
+
+// aro interior de oro cepillado, con las dos ventanas del sensor
+const WIN = [[68.3, 75], [78.4, 85.1]], WY = .27;
+const inRect = (rects, hy) => (th, y) => { const t = wrap(th); return Math.abs(y) < hy && rects.some(w => t > w[0] && t < w[1]); };
+const inWin = inRect(WIN, WY);
+add('liner', 'liner', 'goldB', arc({ t0: -28, t1: 332, y0: th => -Wd(th) / 2, y1: th => Wd(th) / 2, clip: false, cos: true, r0: lb, r1: (th, y) => inWin(th, y) ? lb(th, y) : Math.min(C0, out(th, y)), tb: WIN.flat(), yb: [-WY, WY], dt: 1, ny: 22, c: 0 }));
+
+// PCB flexible (anillo completo) + chips soldados encima
+add('flex', 'flex', 'pi', arc({ t0: -28, t1: 332, r0: th => fb(th), r1: th => ft(th), rc: th => fb(th), tb: islands.flatMap(s => [s.th - s.half, s.th + s.half]), dt: .8, ny: 10, c: .03 }));
+const feet = [];   // huellas de los chips: el bastidor se cajea a su medida
+const chip = (comp, mat, o) => {
+  const r0 = C0 + FLEX + (o.lift || 0), y = o.y || 0, m = o.m ?? .07;
+  add(comp, 'flex', mat, box({ th: o.th, y, r0, lx: o.lx, ly: o.ly, h: o.h, c: o.c ?? .04 }));
+  feet.push({ th: o.th, y0: y - o.ly / 2 - m, y1: y + o.ly / 2 + m, hx: o.lx / 2 + m, D: Ri + r0, h: o.h + .03, through: o.through });
+  return r0;
+};
+const balls = (comp, th, y, n, pitch) => { for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) add(comp, 'flex', 'tin', box({ th, r0: C0 + FLEX, ax: (i - (n - 1) / 2) * pitch, y: y + (j - (n - 1) / 2) * pitch, lx: .2, ly: .2, h: .08, c: .03 })); };
+const cap = (comp, th, y) => {   // condensador cerámico 0402 con sus terminales
+  chip(comp, 'cer', { th, y, lx: .5, ly: .5, h: .5, c: .03, m: .3 });
+  for (const s of [-1, 1]) add(comp, 'flex', 'tin', box({ th, r0: C0 + FLEX, ax: s * .38, y, lx: .26, ly: .52, h: .5, c: .03 }));
+};
+// SoC Bluetooth LE en QFN, con sus pines y su cristal
+chip('ble', 'epoxy', { th: 112, lx: 4, ly: 4, h: .75, m: .16, through: true });
+for (let k = 0; k < 8; k++) for (const s of [-1, 1]) {
+  const p = -1.4 + k * .4;
+  add('ble', 'flex', 'tin', box({ th: 112, r0: C0 + FLEX, ax: p, y: s * 1.93, lx: .2, ly: .3, h: .14, c: .02 }));
+  add('ble', 'flex', 'tin', box({ th: 112, r0: C0 + FLEX, ax: s * 1.93, y: p, lx: .3, ly: .2, h: .14, c: .02 }));
+}
+add('ble', 'flex', 'mark', box({ th: 112, r0: C0 + FLEX + .745, ax: -1.45, y: 1.45, lx: .32, ly: .32, h: .012, c: 0 }));
+chip('ble', 'steel', { th: 131.5, y: 1.2, lx: 1.6, ly: 1.2, h: .4 });
+// IMU de 6 ejes en LGA, con sus pads
+chip('imu', 'epoxy', { th: 146, lx: 2.5, ly: 3, h: .83, m: .1, through: true });
+for (let k = 0; k < 6; k++) for (const s of [-1, 1]) add('imu', 'flex', 'enig', box({ th: 146, r0: C0 + FLEX, ax: s * 1.23, y: -1.125 + k * .45, lx: .1, ly: .24, h: .12, c: .02 }));
+add('imu', 'flex', 'mark', box({ th: 146, r0: C0 + FLEX + .825, ax: -.85, y: 1.1, lx: .26, ly: .26, h: .012, c: 0 }));
+// alimentación y pasivos (parte del flex)
+chip('flex', 'silicon', { th: 166, y: -.4, lx: 1.8, ly: 1.8, h: .45, lift: .07 }); balls('flex', 166, -.4, 4, .4);
+chip('flex', 'choke', { th: 183, y: .5, lx: 2, ly: 1.6, h: .85, through: true });
+for (const [th, y] of [[158, 1.5], [172.5, 1.5], [176.5, -1.55], [190, -1.2], [193.5, 1.5], [201, -.2], [212, 1.1], [224, -1.2], [236, .9], [238.5, -1.3], [279, 1.2], [281.5, -.9], [130.5, -1.2]]) cap('flex', th, y);
+// controlador NFC y elemento seguro: silicio desnudo (WLCSP) sobre bolas de soldadura
+chip('nfc', 'silicon', { th: 252, lx: 2.4, ly: 2.4, h: .5, lift: .07 }); balls('nfc', 252, 0, 6, .4);
+chip('secure', 'siliconSE', { th: 268, lx: 1.7, ly: 1.7, h: .5, lift: .07 }); balls('secure', 268, 0, 4, .4);
+
+// bastidor interno: ocupa la capa de chips de borde a borde, cajeado a la medida de cada chip
+const pocket = (th, y) => {
+  let r = 0;
+  for (const f of feet) {
+    if (y < f.y0 || y > f.y1) continue;
+    const d = ad(th, f.th); if (Math.abs(d) > 40) continue;
+    if (Math.abs(f.D * Math.tan(d * D2R)) <= f.hx) r = Math.max(r, f.through ? 99 : (f.D + f.h) / Math.cos(d * D2R) - Ri);
+  }
+  return r;
+};
+add('frame', 'frame', 'lcp', arc({
+  t0: 96.2, t1: 298.5, r0: (th, y) => Math.max(ft(th), pocket(th, y)), r1: CH1, rc: C0 + FLEX, dt: 1, ny: 8, c: .03,
+  tb: [...feet.flatMap(f => { const h = Math.atan(f.hx / f.D) * R2D; return [f.th - h, f.th + h]; }), ...islands.flatMap(s => [s.th - s.half, s.th + s.half])],
+  yb: feet.flatMap(f => [f.y0, f.y1])
+}));
+
+// módulo de pulso (PPG): bajo el flex, mirando al dedo por las dos ventanas
+const WELL = [[67.8, 75.5], [77.9, 85.6]], WELY = .42, WELD = .5, inWell = inRect(WELL, WELY);
+add('ppg', 'ppg', 'lcpBlack', arc({ t0: 60.2, t1: 97.8, r0: (th, y) => C0 + (inWell(th, y) ? WELD : 0), r1: th => fb(th), rc: C0, tb: WELL.flat(), yb: [-WELY, WELY], dt: .6, ny: 10, c: .03 }));
+for (const th of [69.6, 73.7]) add('ppg', 'ppg', 'ledG', box({ th, r0: C0 + WELD - .26, lx: .26, ly: .4, h: .26, c: .03 }));
+add('ppg', 'ppg', 'ledR', box({ th: 71.65, r0: C0 + WELD - .26, lx: .26, ly: .4, h: .26, c: .03 }));
+add('ppg', 'ppg', 'pd', box({ th: 81.75, r0: C0 + WELD - .2, lx: .9, ly: .55, h: .2, c: .03 }));
+add('ppg', 'ppg', 'glass', [
+  ...arc({ t0: 68.4, t1: 74.9, y0: -WY + .02, y1: WY - .02, clip: false, cos: false, r0: .03, r1: .62, c: .03, ny: 2 }),
+  ...arc({ t0: 78.5, t1: 85, y0: -WY + .02, y1: WY - .02, clip: false, cos: false, r0: .03, r1: .68, c: .03, ny: 2 })]);
+
+// bobina de carga inductiva sobre su ferrita (encima del módulo de pulso, bajo el rojo)
+const film = (t0, t1) => arc({ t0, t1, r0: FE1, r1: (th, y) => cav(th, y) - .08, dt: 1.2, ny: 12 });
+add('charge', 'fer', 'ferrite', arc({ t0: 61.8, t1: 98, r0: CH1, r1: FE1, ny: 8 }));
+add('charge', 'ant', 'filmK', film(61.8, 98));
+add('charge', 'ant', 'copperE', stadium({ tc: 79.9, A: 3.1, ys: [1.9, 1.64, 1.38, 1.12, .86, .6], w: .19 }));
+// antena Bluetooth: meandro de cobre dorado sobre soporte, sin ferrita debajo
+add('ble', 'ant', 'lcp', arc({ t0: 98, t1: 134, r0: CH1, r1: (th, y) => cav(th, y) - .08, ny: 12 }));
+{
+  const ts = [102, 106.5, 111, 115.5, 120, 124.5, 129], cu = { r0: (th, y) => cav(th, y) - .1, rc: FE1 + .02, c: .02, cos: false };
+  ts.forEach((t, k) => {
+    add('ble', 'ant', 'enig', arc({ ...cu, t0: t - .8, t1: t + .8, y0: -1.6, y1: 1.6, ny: 12, dt: .8 }));
+    if (k < ts.length - 1) add('ble', 'ant', 'enig', arc({ ...cu, t0: t + .8, t1: ts[k + 1] - .8, y0: k % 2 ? -1.6 : 1.32, y1: k % 2 ? -1.32 : 1.6, ny: 2, flatEnds: true }));
+  });
+}
+// antena NFC a lo largo del rojo, con la ferrita entre la bobina y el aro interior metálico
+add('nfc', 'fer', 'ferrite', arc({ t0: 134, t1: 298.5, r0: CH1, r1: FE1, dt: 1.5, ny: 8 }));
+add('nfc', 'ant', 'film', film(134, 298.5));
+add('nfc', 'ant', 'copper', stadium({ tc: 216.25, A: (298.5 - 134) / 2 * D2R * (Ri + 1.9) - .5, ys: [1.92, 1.62, 1.32, 1.02], w: .22 }));
+
+// batería Li-Po curva bajo el oro: bolsa con pliegue, lengüetas y terminal
+const fold = y => ss(1.3, 1.45, y) * (1 - ss(1.95, 2.1, y)), inTab = y => Math.abs(Math.abs(y) - .9) < .4;
+add('battery', 'bat', 'pouch', arc({ t0: 358.5, t1: 416.5, r0: th => ft(th), r1: (th, y) => cav(th, y) - .06 * (1 - fold(y)), ny: 22, c: .12 }));
+for (const s of [-1, 1]) add('battery', 'bat', 'nickel', arc({ t0: 416.5, t1: 420.6, y0: s > 0 ? .5 : -1.3, y1: s > 0 ? 1.3 : -.5, clip: false, cos: false, r0: th => ft(th), r1: th => ft(th) + .12, c: .02, ny: 2 }));
+add('battery', 'bat', 'kapton', arc({ t0: 416.5, t1: 421.8, r0: (th, y) => ft(th) + (inTab(y) && wrap(th) < 60.6 ? .12 : 0), rc: th => ft(th), yb: [-1.3, -.5, .5, 1.3], tb: [420.6], dt: .6, ny: 12, c: .04 }));
+
+// recolector cinético bajo el oro: imán y masa de tungsteno que oscilan dentro de una bobina
+const f0 = C0 + FLEX, WN = [311, 346], dW = th => { const w = wrap(th); return w > WN[0] && w < WN[1] ? .22 : 0; };
+const tubeRoof = (t0, t1, dOut, dIn, x = {}) => arc({ t0, t1, inset: dOut, rc: th => f0 + fn(dOut)(th), r0: (th, y) => { const inner = cav(th, y, dIn); return inner > f0 + dIn ? inner : f0 + fn(dOut)(th); }, ny: 26, ...x });
+const tubeFloor = (t0, t1, dOut, dIn, x = {}) => arc({ t0, t1, clip: false, cos: false, y0: th => -yD(th, f0 + dIn, dIn), y1: th => yD(th, f0 + dIn, dIn), r0: th => f0 + fn(dOut)(th), r1: f0 + dIn, ny: 10, ...x });
+add('harvester', 'harv', 'steel', [...arc({ t0: 298.5, t1: 301, r0: f0, ny: 16 }), ...arc({ t0: 356, t1: 358.5, r0: f0, ny: 16 })]);
+add('harvester', 'harv', 'lcpBlack', [...tubeRoof(301, 356, dW, .36, { tb: WN }), ...tubeFloor(301, 356, dW, .36, { tb: WN })]);
+const rip = th => .035 * (.5 - .5 * Math.cos(th * 2 * Math.PI));   // una espira por grado
+add('harvester', 'harv', 'copper', [...tubeRoof(311, 346, 0, .22, { r1: (th, y) => cav(th, y) - rip(th), dt: .25, c: .03 }), ...tubeFloor(311, 346, 0, .22, { c: .03 })]);
+const IM = .39, slug = (t0, t1, c = .05) => arc({ t0, t1, inset: IM, r0: f0 + IM, ny: 14, c });
+add('harvester', 'harv', 'nickel', [...slug(301, 304, .04), ...slug(353, 356, .04)]);   // imanes de tope (muelle magnético)
+add('harvester', 'mass', 'tungsten', [...slug(308.5, 320), ...slug(337, 348.5)], 'mass');
+add('harvester', 'mass', 'nickel', slug(320, 337), 'mass');
+
+/* ───────────────────────── renderer, luz, entorno ───────────────────────── */
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+const EXPO = 1;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = EXPO;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(26, 1, 2, 600);
+
+// Inversa exacta del ACES de three: un color sRGB muestreado de la foto sale idéntico tras el tone mapping.
+const Min = new THREE.Matrix3().set(.59719, .35458, .04823, .076, .90834, .01566, .0284, .13383, .83777).invert();
+const Mout = new THREE.Matrix3().set(1.60475, -.53108, -.07367, -.10208, 1.10813, -.00605, -.00327, -.07276, 1.07602).invert();
+function invTone(c) {
+  const v = new THREE.Vector3(c.r, c.g, c.b).applyMatrix3(Mout);
+  for (const k of ['x', 'y', 'z']) { const y = cl(v[k], 0, .999), A = 1 - .983729 * y, B = .0245786 - .432951 * y, C = -(.000090537 + .238081 * y); v[k] = (-B + Math.sqrt(B * B - 4 * A * C)) / (2 * A); }
+  return v.applyMatrix3(Min).multiplyScalar(.6 / EXPO);
+}
+// fondo: degradado melocotón-coral con los colores de la foto (rejilla 3×3 muestreada en sus bordes)
+{
+  const G = [['#ecccb7', '#edcbb4', '#eac2ab'], ['#f0cab6', '#ecb8a5', '#e7a694'], ['#ebbba5', '#e6a193', '#dd8a7e']].map(r => r.map(h => new THREE.Color().setStyle(h, THREE.SRGBColorSpace).convertLinearToSRGB()));
+  const n = 48, data = new Uint16Array(n * n * 4), c = new THREE.Color();
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const x = i / (n - 1) * 2, y = j / (n - 1) * 2, x0 = Math.min(1, Math.floor(x)), y0 = Math.min(1, Math.floor(y)), fx = x - x0, fy = y - y0;
+    c.copy(G[y0][x0]).lerp(G[y0][x0 + 1], fx).lerp(G[y0 + 1][x0].clone().lerp(G[y0 + 1][x0 + 1], fx), fy).convertSRGBToLinear();   // interpola en sRGB, como se ve en la foto
+    const v = invTone(c), k = (j * n + i) * 4;
+    data[k] = THREE.DataUtils.toHalfFloat(v.x); data[k + 1] = THREE.DataUtils.toHalfFloat(v.y); data[k + 2] = THREE.DataUtils.toHalfFloat(v.z); data[k + 3] = THREE.DataUtils.toHalfFloat(1);
+  }
+  const t = new THREE.DataTexture(data, n, n, THREE.RGBAFormat, THREE.HalfFloatType);
+  t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true; scene.background = t;
+}
+
+const key = new THREE.DirectionalLight(0xfff1e6, 1.6);
+key.position.set(-22, 70, 34); key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -30, right: 30, top: 48, bottom: -30, near: 10, far: 190 });
+key.shadow.bias = -.0004; key.shadow.normalBias = .04; key.shadow.radius = 5;
+scene.add(key, key.target);
+
+/* ───────────────────────── texturas ───────────────────────── */
+const TL = new THREE.TextureLoader(); let pending = 0; const loaded = () => { pending--; };
+const texOpts = (t, rep, srgb) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rep, rep); t.anisotropy = 8; t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; return t; };
+const colorTex = (url, rep) => { pending++; return texOpts(TL.load(url, loaded, undefined, loaded), rep, true); };
+function normalTex(url, rep, strength) {     // mapa de alturas de Codex → normal map
+  const cv = document.createElement('canvas'); cv.width = cv.height = 4; const t = texOpts(new THREE.CanvasTexture(cv), rep, false);
+  pending++; const img = new Image();
+  img.onload = () => {
+    const n = Math.min(2048, img.width); cv.width = cv.height = n; const g = cv.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, 0, 0, n, n); const d = g.getImageData(0, 0, n, n), s = d.data, h = new Float32Array(n * n);
+    for (let i = 0; i < n * n; i++) h[i] = s[i * 4] / 255;
+    const H = (x, y) => h[((y + n) % n) * n + ((x + n) % n)];
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      const dx = (H(x + 1, y - 1) + 2 * H(x + 1, y) + H(x + 1, y + 1) - H(x - 1, y - 1) - 2 * H(x - 1, y) - H(x - 1, y + 1)) * strength;
+      const dy = (H(x - 1, y + 1) + 2 * H(x, y + 1) + H(x + 1, y + 1) - H(x - 1, y - 1) - 2 * H(x, y - 1) - H(x + 1, y - 1)) * strength;
+      const l = 1 / Math.hypot(dx, dy, 1), k = (y * n + x) * 4;
+      s[k] = (-dx * l * .5 + .5) * 255; s[k + 1] = (dy * l * .5 + .5) * 255; s[k + 2] = (l * .5 + .5) * 255; s[k + 3] = 255;
+    }
+    g.putImageData(d, 0, 0); t.needsUpdate = true; loaded();
+  };
+  img.onerror = loaded; img.src = url; return t;
+}
+const nHam = normalTex('assets/tex/hammered_height.png', 1 / 12, 4), nRed = normalTex('assets/tex/red_height.png', 1 / 7, 3), nBrush = normalTex('assets/tex/brushed_height.png', 1 / 6, 2.5);
+const tFlex = colorTex('assets/tex/flex_albedo.png', 8 / (2 * Math.PI * 10.5)), tCu = colorTex('assets/tex/copper_albedo.png', 1 / 5);
+tFlex.offset.y = .5;
+
+/* ───────────────────────── materiales físicos ───────────────────────── */
+const V2 = (a) => new THREE.Vector2(a, a), PM = p => new THREE.MeshPhysicalMaterial(p);
+const MAT = {
+  goldH: PM({ color: 0xf0b257, metalness: 1, roughness: .17, normalMap: nHam, normalScale: V2(.3) }),
+  goldB: PM({ color: 0xe8ad5e, metalness: 1, roughness: .44, anisotropy: .4, anisotropyRotation: Math.PI / 2, normalMap: nBrush, normalScale: V2(.3) }),
+  red: PM({ color: 0xd23c2b, roughness: .62, sheen: .55, sheenRoughness: .45, sheenColor: 0xff9078, clearcoat: .1, clearcoatRoughness: .55, normalMap: nRed, normalScale: V2(.4) }),
+  copper: PM({ color: 0xfff2e2, metalness: 1, roughness: .3, map: tCu }),
+  copperE: PM({ color: 0xe6c8b4, metalness: 1, roughness: .36, map: tCu, clearcoat: .4, clearcoatRoughness: .3 }),   // hilo esmaltado
+  enig: PM({ color: 0xedc867, metalness: 1, roughness: .32 }),
+  silicon: PM({ color: 0x2b2f3a, metalness: .85, roughness: .1, clearcoat: .7, clearcoatRoughness: .05 }),
+  siliconSE: PM({ color: 0x33303f, metalness: .85, roughness: .1, clearcoat: .7, clearcoatRoughness: .05 }),
+  epoxy: PM({ color: 0x18191b, roughness: .58 }),
+  mark: PM({ color: 0x77797d, roughness: .7 }),
+  tin: PM({ color: 0xcfd1d5, metalness: 1, roughness: .28 }),
+  steel: PM({ color: 0xbdc0c6, metalness: 1, roughness: .34 }),
+  nickel: PM({ color: 0xdcdde0, metalness: 1, roughness: .16 }),
+  tungsten: PM({ color: 0x5b5e65, metalness: 1, roughness: .46 }),
+  pi: PM({ color: new THREE.Color(1.2, 1.45, 1.7), map: tFlex, roughness: .42, clearcoat: .5, clearcoatRoughness: .25 }),            // poliimida del flex
+  film: PM({ color: 0xcf7f22, roughness: .4, clearcoat: .6, clearcoatRoughness: .2 }),
+  filmK: PM({ color: 0x1d1c1e, roughness: .5, clearcoat: .4 }),
+  kapton: PM({ color: 0x8f5c18, roughness: .42, clearcoat: .5 }),
+  pouch: PM({ color: 0xc9cdd3, metalness: .9, roughness: .4, normalMap: nRed, normalScale: V2(.7) }),          // bolsa de aluminio
+  ferrite: PM({ color: 0x2a2b2f, roughness: .9 }),
+  choke: PM({ color: 0x3a3b40, roughness: .8 }),
+  lcp: PM({ color: 0xe7dcc5, roughness: .6, sheen: .25 }),
+  lcpBlack: PM({ color: 0x1c1c20, roughness: .5 }),
+  cer: PM({ color: 0xb59b78, roughness: .6 }),
+  glass: PM({ color: 0x0e0908, roughness: .06, transparent: true, opacity: .6, clearcoat: 1, clearcoatRoughness: .04, depthWrite: false }),
+  ledG: PM({ color: 0x0c2a12, roughness: .3, emissive: 0x35ff6a, emissiveIntensity: 0 }),
+  ledR: PM({ color: 0x2a0c0c, roughness: .3, emissive: 0xff3322, emissiveIntensity: 0 }),
+  pd: PM({ color: 0x1a2c5c, metalness: .6, roughness: .18, clearcoat: 1 }),
+};
+
+/* ───────────────────────── mallas ───────────────────────── */
+const LV = {   // capas de la vista explosionada: altura a lo largo del eje y retardo
+  shR: { y: 27, d: 0 }, shG: { y: 24, d: .1 }, ant: { y: 18, d: 0 }, fer: { y: 12.8, d: .08 }, harv: { y: 9.6, d: .2 }, frame: { y: 7.3, d: .16 },
+  bat: { y: 7.3, d: .22 }, mass: { y: 4.6, d: .3 }, flex: { y: 0, d: 0 }, ppg: { y: -3, d: .35 }, liner: { y: -8.5, d: .12 }
+};
+const ring = new THREE.Group(); scene.add(ring);
+const ppgC = new THREE.Vector3(...P(79, 0, .9)), ppgOut = new THREE.Vector3(Math.cos(79 * D2R), 0, Math.sin(79 * D2R));
+const ppgPivot = new THREE.Group(); ring.add(ppgPivot);
+const meshes = [], comps = {};
+for (const [k, geos] of buckets) {
+  const [comp, lvl, mat, wedge, tag] = k.split('|');
+  const C = comps[comp] ||= { mats: {}, w: 0 };
+  const m = C.mats[mat] ||= Object.assign(MAT[mat].clone(), { userData: { c: MAT[mat].color.clone(), env: 1 } });
+  const mesh = new THREE.Mesh(mergeGeometries(geos), m);
+  mesh.castShadow = mesh.receiveShadow = mat !== 'glass';
+  Object.assign(mesh.userData, { comp, lvl, wedge: wedge === '1', mass: tag === 'mass', led: mat.startsWith('led'), glass: mat === 'glass' });
+  if (lvl === 'ppg') { mesh.position.copy(ppgC).negate(); ppgPivot.add(mesh); } else ring.add(mesh);
+  meshes.push(mesh); for (const g of geos) g.dispose();
+}
+buckets.clear();
+// ?check → comprueba que cada pieza es un sólido cerrado (toda arista la comparten un nº par de triángulos)
+if (Q.has('check')) {
+  const bad = {};
+  for (const m of meshes) {
+    const p = m.geometry.attributes.position.array, ix = m.geometry.index.array, E = new Map(), key = i => `${Math.round(p[i * 3] * 2e3)},${Math.round(p[i * 3 + 1] * 2e3)},${Math.round(p[i * 3 + 2] * 2e3)}`;
+    for (let t = 0; t < ix.length; t += 3) for (let e = 0; e < 3; e++) { const a = key(ix[t + e]), b = key(ix[t + (e + 1) % 3]); if (a !== b) { const k = a < b ? a + '|' + b : b + '|' + a; E.set(k, (E.get(k) || 0) + 1); } }
+    let open = 0; for (const n of E.values()) if (n % 2) open++;
+    if (open) bad[`${m.userData.comp}/${m.userData.lvl}/${m.userData.wedge ? 'cuña' : 'cuerpo'}`] = open;
+  }
+  console.log('[check] aristas abiertas por pieza:', JSON.stringify(bad)); window.__open = bad;
+}
+
+// sombra de contacto bajo el anillo, como en la foto
+const floor = (() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256; const g = cv.getContext('2d'), gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (const [o, a] of [[0, .74], [.3, .5], [.6, .19], [.85, .04], [1, 0]]) gr.addColorStop(o, `rgb(${a * 255},${a * 255},${a * 255})`);
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256); g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+  const v = invTone(new THREE.Color().setStyle('#8a573f', THREE.SRGBColorSpace));
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: new THREE.Color(v.x, v.y, v.z), alphaMap: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2; scene.add(m); return m;
+})();
+
+// ondas de radio: salen por el ecuador del tramo rojo; en el oro mueren nada más cruzar la costura
+const waveMat = mode => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide, uniforms: { uT: { value: 0 }, uK: { value: 0 } }, defines: { MODE: mode },
+  vertexShader: 'varying vec2 vP; void main(){ vP=position.xy; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+  fragmentShader: `varying vec2 vP; uniform float uT,uK;
+    void main(){
+      float r=length(vP), dg=abs(degrees(atan(-vP.y,vP.x)));           // dg: ángulo desde el centro del oro
+      #if MODE==0
+        float cr=pow(.5+.5*cos(6.2832*((r-11.6)/4.6-uT*.4)),18.);       // frentes de onda que se alejan del tramo rojo
+        float a=cr*smoothstep(11.5,13.,r)*(1.-smoothstep(15.,48.,r))*smoothstep(61.,72.,dg)*.8;
+      #else
+        float ds=max(60.-dg,0.)*.2;                                     // mm recorridos dentro del oro desde la costura
+        float wall=smoothstep(8.9,9.3,r)*(1.-smoothstep(11.9,12.4,r))*step(dg,61.);
+        float a=(pow(.5+.5*cos(6.2832*(ds/1.5-uT*.4)),7.)*exp(-ds/1.6)*.9+exp(-ds*ds*6.)*(.3+.25*sin(uT*3.1416)))*wall;
+      #endif
+      gl_FragColor=vec4(vec3(2.6,2.45,2.2),clamp(a,0.,1.)*uK);
+    }`
+});
+const waves = new THREE.Mesh(new THREE.CircleGeometry(60, 96), waveMat(0)), ticks = new THREE.Mesh(new THREE.CircleGeometry(13, 96), waveMat(1));
+for (const w of [waves, ticks]) { w.rotation.x = -Math.PI / 2; w.visible = false; ring.add(w); }
+ticks.position.y = 3.7;
+const noAO = [floor, waves, ticks];
+
+/* ───────────────────────── postproceso ───────────────────────── */
+let PR = Math.min(devicePixelRatio || 1, 2), slow = 0;
+// MSAA ×4 solo donde hace falta: la escena se pinta en su propio buffer multimuestra y el resto de pasadas trabaja ya resuelto
+class SceneMSAA extends Pass {
+  constructor() {
+    super(); this.needsSwap = false; this.rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 });
+    this.q = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: THREE.UniformsUtils.clone(CopyShader.uniforms), vertexShader: CopyShader.vertexShader, fragmentShader: CopyShader.fragmentShader, depthTest: false, depthWrite: false }));
+    this.q.material.uniforms.tDiffuse.value = this.rt.texture;
+  }
+  setSize(w, h) { this.rt.setSize(w, h); }
+  render(r, writeBuffer, readBuffer) { r.setRenderTarget(this.rt); r.clear(); r.render(scene, camera); r.setRenderTarget(readBuffer); this.q.render(r); }
+}
+const composer = new EffectComposer(renderer);
+composer.addPass(new SceneMSAA());
+const gtao = new GTAOPass(scene, camera, 4, 4);
+gtao.blendIntensity = .9;
+gtao.updateGtaoMaterial({ radius: 1.3, distanceExponent: 1, thickness: 1, scale: 1.15, samples: 8, distanceFallOff: 1, screenSpaceRadius: false });
+gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, radiusExponent: 1, rings: 2, samples: 8 });
+{ // AO a media resolución y sin contar el suelo ni las ondas
+  const size = gtao.setSize.bind(gtao), ov = gtao.overrideVisibility.bind(gtao), rv = gtao.restoreVisibility.bind(gtao); let bg;
+  gtao.setSize = (w, h) => size(Math.ceil(w / 2), Math.ceil(h / 2));
+  gtao.overrideVisibility = () => { ov(); for (const o of noAO) o.visible = false; bg = scene.background; scene.background = null; };   // el plano de fondo no debe entrar en el G-buffer
+  gtao.restoreVisibility = () => { rv(); scene.background = bg; };
+}
+composer.addPass(gtao);
+// bloom selectivo: solo los LEDs del sensor (el resto se pinta en negro en una pasada aparte, a media resolución)
+const bloomC = new EffectComposer(renderer, new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType }));
+bloomC.renderToScreen = false;
+bloomC.addPass(new RenderPass(scene, camera, null, new THREE.Color(0), 1));
+bloomC.addPass(new UnrealBloomPass(new THREE.Vector2(4, 4), .7, .3, 0));
+const addBloom = new ShaderPass(new THREE.ShaderMaterial({
+  uniforms: { tDiffuse: { value: null }, tBloom: { value: bloomC.renderTarget2.texture }, k: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+  fragmentShader: 'uniform sampler2D tDiffuse,tBloom; uniform float k; varying vec2 vUv; void main(){ gl_FragColor=texture2D(tDiffuse,vUv)+k*vec4(texture2D(tBloom,vUv).rgb,0.); }'
+}), 'tDiffuse');
+composer.addPass(addBloom);
+composer.addPass(new OutputPass());
+const dark = new THREE.MeshBasicMaterial({ color: 0 }), keep = new Map();
+function renderBloom() {
+  const bg = scene.background; scene.background = null;
+  for (const m of meshes) { const d = m.userData; if (d.glass || d.comp !== 'ppg') m.visible = false; else if (!d.led) { keep.set(m, m.material); m.material = dark; } }
+  for (const o of noAO) { keep.set(o, o.visible); o.visible = false; }
+  renderer.shadowMap.autoUpdate = false; bloomC.render(); renderer.shadowMap.autoUpdate = true;
+  for (const m of meshes) { m.visible = true; if (keep.has(m)) m.material = keep.get(m); }
+  for (const o of noAO) o.visible = keep.get(o);
+  keep.clear(); scene.background = bg;
+}
+let VW = 1, VH = 1;
+function resize() {
+  VW = innerWidth; VH = innerHeight;
+  renderer.setPixelRatio(PR); renderer.setSize(VW, VH, false);
+  composer.setPixelRatio(PR); composer.setSize(VW, VH);
+  bloomC.setPixelRatio(PR / 2); bloomC.setSize(VW, VH);
+  camera.aspect = VW / VH; measure();
+}
+
+/* ───────────────────────── recorrido ───────────────────────── */
+const STAGES = [...document.querySelectorAll('.stage')]; let bounds = [];
+function measure() {
+  let y = 0; bounds = STAGES.map(s => { const b = y; y += s.offsetHeight; return b; });
+  bounds.push(y - innerHeight);
+}
+function scrollU() {
+  const s = cl(scrollY, 0, bounds[bounds.length - 1]);
+  for (let k = STAGES.length - 1; k >= 0; k--) if (s >= bounds[k]) return k + cl((s - bounds[k]) / Math.max(1, bounds[k + 1] - bounds[k]));
+  return 0;
+}
+// fotogramas clave: u = nº de etapa + avance. Los campos omitidos heredan del anterior.
+const F = ['roll', 'tx', 'spin', 'el', 'dist', 'cut', 'eIn', 'eSh', 'redOp', 'ant', 'shift', 'hero', 'ax', 'ay', 'az', 'floor'];
+const KEYS = []; const K = (u, o) => KEYS.push({ ...(KEYS[KEYS.length - 1] || {}), ...o, u });
+const A = (th, y, r) => { const p = P(th, y, r); return { ax: p[0], ay: p[1], az: p[2] }; };
+const HERO = { roll: 35, tx: 42, spin: 190, el: 6, dist: 84, shift: 0, ax: 0, ay: 0, az: 0, floor: 1 };
+K(0,    { ...HERO, cut: 0, eIn: 0, eSh: 0, redOp: 1, ant: 0, hero: 1 });                     // 1 · portada
+K(1,    {});
+K(1.25, { roll: 0, tx: 10, spin: 202, el: 12, dist: 78, hero: 0, shift: -.1 });              // 2 · gira y se corta
+K(1.45, { cut: 1, el: 16, dist: 70, ay: 3 });
+K(1.62, { spin: 176, el: 9, dist: 34, ...A(332, 0, 1.5), shift: -.06 });                     //     sección bajo el oro
+K(1.76, {});
+K(1.9,  { spin: 228, ...A(252, 0, 1.3) });                                                   //     sección bajo el rojo
+K(2.0,  {});
+K(2.25, { cut: 0, spin: 215, tx: 7, el: 14, dist: 122, ax: 0, ay: 8.5, az: 0, shift: -.1, floor: .5 });   // 3 · explosionado
+K(2.85, { eIn: 1, eSh: 1, spin: 225 });
+K(3.0,  { spin: 232 });                                                                      // 4 · recorrido (lo gobierna TOUR)
+K(4.0,  { spin: 660 });
+K(4.3,  { eIn: 0, eSh: .45, dist: 100, ay: 4, el: 34, tx: 0, spin: 760, floor: .8 });        // 5 · antenas bajo el rojo
+K(4.5,  { eSh: 0, redOp: .3, el: 50, dist: 84, ay: 0, spin: 810, shift: -.08 });
+K(4.58, { ant: 1 });
+K(5.0,  { spin: 835 });
+K(5.25, { ant: 0, redOp: 1 });                                                               // 6 · vuelve a ser joya
+K(5.92, { ...HERO, spin: 910, hero: 1 });
+K(6,    {});
+function sample(u) {
+  let k = 0; while (k < KEYS.length - 2 && u > KEYS[k + 1].u) k++;
+  const a = KEYS[k], b = KEYS[k + 1], t = ss(a.u, b.u, u), o = {};
+  for (const f of F) o[f] = mix(a[f], b[f], t);
+  return o;
+}
+// paradas del recorrido, en orden de giro alrededor del anillo
+const TOUR = [   // rad: semitamaño de la pieza (mm), para colocar su contenedor al lado
+  { id: 'ppg', th: 79, lvl: 'ppg', r: .9, dist: 24, el: 6, rad: 3.2 },
+  { id: 'charge', th: 80, lvl: 'ant', r: 1.9, dist: 30, el: 14, rad: 3.6 },
+  { id: 'ble', th: 112, lvl: 'flex', r: 1.2, dist: 30, el: 16, rad: 2.6 },
+  { id: 'imu', th: 146, lvl: 'flex', r: 1.3, dist: 22, el: 16, rad: 1.9 },
+  { id: 'flex', th: 184, lvl: 'flex', r: 1, dist: 42, el: 14, rad: 5.5 },
+  { id: 'frame', th: 204, lvl: 'frame', r: 1.5, dist: 44, el: 12, rad: 6 },
+  { id: 'nfc', th: 222, lvl: 'ant', r: 1.9, dist: 44, el: 12, rad: 6.5 },
+  { id: 'secure', th: 268, lvl: 'flex', r: 1.1, dist: 20, el: 16, rad: 1.4 },
+  { id: 'harvester', th: 329, lvl: 'harv', r: 1.8, y: -2.5, dist: 38, el: 8, rad: 5.5 },
+  { id: 'battery', th: 387.5, lvl: 'bat', r: 2.4, dist: 38, el: 12, rad: 5.5 },
+];
+for (const t of TOUR) { t.el2 = document.querySelector(`.part[data-part="${t.id}"]`); t.p = new THREE.Vector3(...P(t.th, t.y || 0, t.r)); t.w = 0; t.scr = new THREE.Vector3(); }
+
+// arrastre: girar el anillo en cualquier momento
+let yaw = 0, pitch = 0, dragging = false, lx = 0, ly = 0;
+canvas.addEventListener('pointerdown', e => { dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); });
+canvas.addEventListener('pointermove', e => { if (!dragging) return; yaw += (e.clientX - lx) * .006; pitch = cl(pitch + (e.clientY - ly) * .006, -1.3, 1.3); lx = e.clientX; ly = e.clientY; });
+for (const ev of ['pointerup', 'pointercancel']) canvas.addEventListener(ev, () => { dragging = false; canvas.classList.remove('drag'); });
+
+const lvY = (n, S) => { const L = LV[n], e = n === 'shR' || n === 'shG' ? S.eSh : S.eIn; return L.y * ss(L.d, L.d + .6, e); };
+const qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
+const tgt = new THREE.Vector3(), tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3();
+let u = 0, last = performance.now(), heroA = 0, fps = 60, started = false;
+window.__ik = { u: Q.has('u') ? +Q.get('u') : null, still: Q.has('still'), get fps() { return fps; }, KEYS, TOUR, meshes, MAT, HERO, renderer };
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.1, (now - last) / 1000); last = now; fps = mix(fps, 1 / Math.max(dt, 1e-3), .05);
+  const time = __ik.still ? 0 : now / 1000;
+  const uT = __ik.u ?? scrollU(), du = uT - u;
+  u = !started || __ik.still ? uT : u + du * (1 - Math.exp(-dt * 7)); started = true;
+  if (Math.abs(du) > 1e-4 && !dragging) { const k = Math.exp(-Math.abs(du) * 30 - dt * .4); yaw *= k; pitch *= k; }   // al seguir el scroll, vuelve al encuadre
+  const S = sample(u);
+
+  // recorrido por componentes
+  const n = TOUR.length, s = (u - 3) * n; let tw = 0, q = 0;
+  if (u > 3 && u < 4.2) { tw = ss(0, .3, s) * (1 - ss(4, 4.18, u)); const i = cl(Math.floor(s), 0, n - 1); q = Math.min(n - 1, i + ss(.72, 1, s - i)); }
+  const ia = Math.floor(q), ib = Math.min(n - 1, ia + 1), f = q - ia, Ta = TOUR[ia], Tb = TOUR[ib];
+  for (const t of TOUR) t.w = 0; Ta.w += (1 - f) * tw; Tb.w += f * tw;
+  const spin = mix(S.spin, mix(Ta.th, Tb.th, f) + 270, tw) + (heroA = __ik.still ? 0 : heroA + dt * 9 * (S.hero > .01), ad(heroA, 0) * S.hero);
+
+  // pose del anillo
+  ring.quaternion.setFromAxisAngle(Y, yaw).multiply(qa.setFromAxisAngle(X, pitch)).multiply(qa.setFromAxisAngle(Z, S.roll * D2R)).multiply(qa.setFromAxisAngle(X, S.tx * D2R)).multiply(qa.setFromAxisAngle(Y, spin * D2R));
+  // capas, cuña del corte, módulo de pulso y masa del recolector
+  const ppgK = ss(LV.ppg.d, LV.ppg.d + .6, S.eIn), osc = Math.sin(time * 5.2) * 3.2 * D2R * comps.harvester.w;
+  for (const m of meshes) {
+    const d = m.userData;
+    if (d.lvl !== 'ppg') m.position.y = lvY(d.lvl, S) + (d.wedge ? 12 * S.cut : 0);
+    if (d.mass) m.rotation.y = osc;
+  }
+  ppgPivot.position.copy(ppgC).addScaledVector(ppgOut, 4.5 * ppgK).setY(ppgC.y + LV.ppg.y * ppgK); ppgPivot.rotation.y = Math.PI * ppgK;   // sale y se gira para enseñar la óptica
+  // resaltado del componente en foco
+  for (const id in comps) comps[id].w = 0; for (const t of TOUR) comps[t.id].w += t.w;
+  for (const id in comps) { const C = comps[id], k = 1 - .55 * tw * (1 - C.w); for (const mk in C.mats) { const m = C.mats[mk]; m.color.copy(m.userData.c).multiplyScalar(k); m.envMapIntensity = k; } }
+  const led = comps.ppg.w; comps.ppg.mats.ledG.emissiveIntensity = 3.5 * led; comps.ppg.mats.ledR.emissiveIntensity = 3.5 * led * (.6 + .4 * Math.sin(time * 6));
+  const red = comps.shellR.mats.red, tr = S.redOp < .995; if (red.transparent !== tr) { red.transparent = tr; red.needsUpdate = true; } red.opacity = S.redOp;
+  for (const w of [waves, ticks]) { w.visible = S.ant > .003; w.material.uniforms.uK.value = S.ant; w.material.uniforms.uT.value = time; }
+
+  // cámara
+  ring.updateMatrixWorld(true);
+  const anchor = t => t.id === 'ppg' ? ppgPivot.getWorldPosition(tmp2) : tmp2.copy(t.p).setY(t.p.y + lvY(t.lvl, S)).applyMatrix4(ring.matrixWorld);
+  tgt.set(S.ax, S.ay, S.az).applyMatrix4(ring.matrixWorld);
+  if (tw > 0) { tmp.copy(anchor(Ta)); tmp.lerp(anchor(Tb), f); tgt.lerp(tmp, tw); }
+  const el = mix(S.el, mix(Ta.el, Tb.el, f), tw) * D2R, dist = mix(S.dist, mix(Ta.dist, Tb.dist, f), tw), shift = mix(S.shift, .13, tw);
+  camera.position.set(tgt.x, tgt.y + dist * Math.sin(el), tgt.z + dist * Math.cos(el)); camera.lookAt(tgt);
+  camera.setViewOffset(VW, VH, shift * VW, 0, VW, VH);
+  // sombra de contacto
+  const fy = -15.5 - 4 * S.eIn; floor.position.set(0, fy, 0); floor.scale.setScalar(32 * (1 + .5 * S.eIn)); floor.material.opacity = S.floor;
+  key.target.position.set(0, 12 * S.eSh, 0);
+
+  // contenedores de componente: siguen a su pieza
+  for (const t of TOUR) {
+    if (t.w < .01) { if (t.shown) { t.el2.style.opacity = 0; t.shown = false; } continue; }
+    t.scr.copy(anchor(t)).project(camera);
+    const x = (t.scr.x * .5 + .5) * VW + t.rad / (dist * Math.tan(13 * D2R)) * VH / 2 + 34, y = (-t.scr.y * .5 + .5) * VH;
+    t.el2.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px) translateY(-50%)`; t.el2.style.opacity = (t.w * t.w).toFixed(3); t.shown = true;
+  }
+
+  addBloom.uniforms.k.value = led; if (led > .01) renderBloom();
+  composer.render();
+  // ponytail: si el equipo no llega a ~54 fps durante 1,5 s, baja un punto la resolución (suelo ×1,25). No vuelve a subir.
+  slow = dt > 1 / 54 && document.hasFocus() ? slow + 1 : 0;
+  if (slow > 90 && PR > 1.25) { PR = Math.max(1.25, PR - .25); slow = 0; resize(); }
+}
+
+/* ───────────────────────── arranque ───────────────────────── */
+new RGBELoader().load('assets/studio_small_08_2k.hdr', hdr => {
+  // el HDRI de estudio se tiñe y se rodea con el set melocotón de la foto para que el oro refleje ese ambiente
+  const pm = new THREE.PMREMGenerator(renderer), es = new THREE.Scene();
+  es.add(new THREE.Mesh(new THREE.SphereGeometry(100, 64, 32), new THREE.MeshBasicMaterial({ map: hdr, side: THREE.BackSide, color: new THREE.Color(1.15, .98, .86) })));
+  const card = (hex, k, w, h, pos, rot) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color().setStyle(hex, THREE.SRGBColorSpace).multiplyScalar(k), side: THREE.DoubleSide })); m.position.set(...pos); m.rotation.set(...rot); es.add(m); };
+  card('#ecc5b0', .9, 400, 400, [0, -40, 0], [-Math.PI / 2, 0, 0]);       // suelo melocotón
+  card('#e19685', .8, 400, 160, [0, 10, -90], [0, 0, 0]);                 // fondo coral
+  scene.environment = pm.fromScene(es, 0, 1, 300).texture; scene.environmentIntensity = 1; hdr.dispose(); pm.dispose();
+  resize(); addEventListener('resize', resize);
+  const go = () => pending > 0 ? setTimeout(go, 50) : (requestAnimationFrame(frame), requestAnimationFrame(() => canvas.classList.add('ready')));
+  go();
+});
+</script>
+</body>
+</html>
